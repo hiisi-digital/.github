@@ -1,0 +1,269 @@
+name: Deno Release
+
+on:
+  workflow_call:
+    inputs:
+      bump:
+        description: "Version bump type"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run (validate without publishing)"
+        required: false
+        type: boolean
+        default: true
+      prerelease_tag:
+        description: "Prerelease tag (e.g. alpha.1, beta.2) — leave empty for stable"
+        required: false
+        type: string
+        default: ""
+      deno-version:
+        description: "Deno version to use"
+        required: false
+        type: string
+        default: "v2.x"
+      working-directory:
+        description: "Working directory for the package"
+        required: false
+        type: string
+        default: "."
+      check-entry:
+        description: "Entry point for type checking"
+        required: false
+        type: string
+        default: "mod.ts"
+      test-args:
+        description: "Additional arguments for deno test"
+        required: false
+        type: string
+        default: ""
+      allow-slow-types:
+        description: "Allow publishing with slow types"
+        required: false
+        type: boolean
+        default: true
+      import-example:
+        description: "Import example for changelog (e.g. 'import foo from \"pkg\"')"
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      id-token: write # JSR provenance
+
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ inputs.deno-version }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      # ── Version calculation ──────────────────────────────────────────
+
+      - name: Calculate new version
+        id: version
+        run: |
+          CURRENT=$(deno eval "console.log(JSON.parse(Deno.readTextFileSync('deno.json')).version)")
+          echo "current=$CURRENT" >> $GITHUB_OUTPUT
+
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${CURRENT%%-*}"
+
+          case "${{ inputs.bump }}" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+          esac
+
+          NEW="${MAJOR}.${MINOR}.${PATCH}"
+
+          PRE="${{ inputs.prerelease_tag }}"
+          if [ -n "$PRE" ]; then
+            NEW="${NEW}-${PRE}"
+          fi
+
+          PKG_NAME=$(deno eval "console.log(JSON.parse(Deno.readTextFileSync('deno.json')).name)")
+
+          echo "new=$NEW" >> $GITHUB_OUTPUT
+          echo "tag=v${NEW}" >> $GITHUB_OUTPUT
+          echo "name=$PKG_NAME" >> $GITHUB_OUTPUT
+          echo "prerelease=$( [ -n \"$PRE\" ] && echo true || echo false )" >> $GITHUB_OUTPUT
+
+          echo "## Version" >> $GITHUB_STEP_SUMMARY
+          echo "- Current: \`$CURRENT\`" >> $GITHUB_STEP_SUMMARY
+          echo "- New: \`$NEW\` (\`${{ inputs.bump }}\`)" >> $GITHUB_STEP_SUMMARY
+          echo "- Tag: \`v${NEW}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Dry run: \`${{ inputs.dry_run }}\`" >> $GITHUB_STEP_SUMMARY
+
+      - name: Update deno.json version
+        run: |
+          deno eval '
+            const config = JSON.parse(Deno.readTextFileSync("deno.json"));
+            config.version = "${{ steps.version.outputs.new }}";
+            Deno.writeTextFileSync("deno.json", JSON.stringify(config, null, 2) + "\n");
+          '
+          echo "Updated deno.json to ${{ steps.version.outputs.new }}"
+          cat deno.json
+
+      # ── Update README dependency versions ────────────────────────────
+
+      - name: Update README dependency versions
+        run: |
+          if [ -f README.md ]; then
+            # Extract viola dependency version from deno.json if it exists
+            VIOLA_VERSION=$(deno eval '
+              const config = JSON.parse(Deno.readTextFileSync("deno.json"));
+              const violaDep = config.imports?.["@hiisi/viola"] || "";
+              const match = violaDep.match(/@(\^?\d+\.\d+(\.\d+)?)/);
+              console.log(match ? match[1] : "");
+            ')
+            
+            if [ -n "$VIOLA_VERSION" ]; then
+              sed -i "s/\`@hiisi\/viola\` \^[0-9.]*$/\`@hiisi\/viola\` $VIOLA_VERSION/" README.md
+              echo "Updated README.md with viola version $VIOLA_VERSION"
+            fi
+          fi
+
+      # ── Validation ───────────────────────────────────────────────────
+
+      - name: Type check
+        run: deno check ${{ inputs.check-entry }}
+
+      - name: Run tests
+        run: deno test ${{ inputs.test-args }}
+
+      - name: Validate publish config
+        run: |
+          deno eval '
+            const c = JSON.parse(Deno.readTextFileSync("deno.json"));
+            const required = ["name", "version", "exports"];
+            for (const key of required) {
+              if (!c[key]) { console.error("Missing " + key); Deno.exit(1); }
+            }
+            console.log(c.name + "@" + c.version + " — config valid");
+          '
+
+      - name: Dry-run publish
+        run: |
+          ARGS="--dry-run --allow-dirty"
+          if [ "${{ inputs.allow-slow-types }}" = "true" ]; then
+            ARGS="$ARGS --allow-slow-types"
+          fi
+          deno publish $ARGS
+
+      # ── Release (skipped in dry run) ─────────────────────────────────
+
+      - name: Commit version bump
+        if: inputs.dry_run == false
+        run: |
+          git add deno.json README.md 2>/dev/null || git add deno.json
+          git commit -m "release: v${{ steps.version.outputs.new }}"
+
+      - name: Create and push tag
+        if: inputs.dry_run == false
+        run: |
+          git tag "v${{ steps.version.outputs.new }}"
+          git push origin main --tags
+
+      - name: Publish to JSR
+        if: inputs.dry_run == false
+        run: |
+          ARGS="--allow-dirty"
+          if [ "${{ inputs.allow-slow-types }}" = "true" ]; then
+            ARGS="$ARGS --allow-slow-types"
+          fi
+          deno publish $ARGS
+
+      - name: Generate changelog
+        if: inputs.dry_run == false
+        id: changelog
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          TAG="v${{ steps.version.outputs.new }}"
+          FILE=$(mktemp)
+
+          echo "## What's Changed" > "$FILE"
+          echo "" >> "$FILE"
+
+          if [ -n "$PREV_TAG" ]; then
+            git log --pretty=format:"- %s (%h)" "$PREV_TAG".."$TAG" >> "$FILE" || true
+            COMPARE="${PREV_TAG}...${TAG}"
+          else
+            git log --pretty=format:"- %s (%h)" >> "$FILE" || true
+            COMPARE="$(git rev-list --max-parents=0 HEAD)...${TAG}"
+          fi
+
+          echo "" >> "$FILE"
+          echo "" >> "$FILE"
+          echo "## Install" >> "$FILE"
+          echo "" >> "$FILE"
+          echo '```bash' >> "$FILE"
+          echo "deno add jsr:${{ steps.version.outputs.name }}" >> "$FILE"
+          echo '```' >> "$FILE"
+          
+          IMPORT_EXAMPLE="${{ inputs.import-example }}"
+          if [ -n "$IMPORT_EXAMPLE" ]; then
+            echo "" >> "$FILE"
+            echo '```ts' >> "$FILE"
+            echo "$IMPORT_EXAMPLE" >> "$FILE"
+            echo '```' >> "$FILE"
+          fi
+          
+          echo "" >> "$FILE"
+          echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${COMPARE}" >> "$FILE"
+
+          echo "file=$FILE" >> $GITHUB_OUTPUT
+
+      - name: Create GitHub Release
+        if: inputs.dry_run == false
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.new }}
+          name: v${{ steps.version.outputs.new }}
+          body_path: ${{ steps.changelog.outputs.file }}
+          draft: false
+          prerelease: ${{ steps.version.outputs.prerelease }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── Summary ──────────────────────────────────────────────────────
+
+      - name: Summary
+        if: inputs.dry_run == false
+        run: |
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## Released" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Package**: [${{ steps.version.outputs.name }}@${{ steps.version.outputs.new }}](https://jsr.io/${{ steps.version.outputs.name }}@${{ steps.version.outputs.new }})" >> $GITHUB_STEP_SUMMARY
+          echo "- **GitHub Release**: [v${{ steps.version.outputs.new }}](https://github.com/${{ github.repository }}/releases/tag/v${{ steps.version.outputs.new }})" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```bash' >> $GITHUB_STEP_SUMMARY
+          echo "deno add jsr:${{ steps.version.outputs.name }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: Dry-run summary
+        if: inputs.dry_run == true
+        run: |
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## Dry Run Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "All checks passed. Run again with **dry_run: false** to publish." >> $GITHUB_STEP_SUMMARY
